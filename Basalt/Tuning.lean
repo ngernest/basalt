@@ -36,10 +36,19 @@ structure Site where
   name   : Lean.Name
   /-- Index into `Tuning.schedules` of this site's first branch. -/
   offset : Nat
-  /-- Number of branches at this site. -/
+  /-- Number of *tunable* branches at this site — equivalently, the number of `Tuning.schedules`
+  entries it occupies, `offset` through `offset + arity - 1`. Equal to `holes.size` unless the site
+  has fixed branches (see `fixed`). -/
   arity  : Nat
-  /-- Number of recursive calls made by each branch. -/
+  /-- Number of recursive calls made by each branch. One entry per branch in the source, tunable or
+  not, so `holes.size` is the site's arity *as written*. -/
   holes  : Array Nat
+  /-- Positions (in the source branch list) of branches whose weight `@[tunable]` left as written,
+  because it could not read it as a positive `Nat` literal: a literal `0`, or a weight computed from
+  the generator's arguments. These consume no schedule entry and no `θ` can change them — which is
+  what keeps a deliberately-pruned branch pruned. Branch `j` of the site, if not in `fixed`, reads
+  its weight at `offset` plus the number of tunable branches before `j`. -/
+  fixed  : Array Nat := #[]
   deriving Repr, DecidableEq, Inhabited
 
 /-- The weight of the branch whose schedule lives at flat index `i` (that is, `Site.offset + j` for
@@ -67,3 +76,22 @@ theorem Tuning.sum_map_fst_pos {β : Type u} (θ : Tuning) (i d : Nat) (g : β)
   simp only [List.map_cons, List.sum_cons]
   have := Tuning.weight_pos θ i d
   omega
+
+/-- The same, for a `Tuning` read anywhere in the list rather than at its head.  `@[tunable]` needs
+  this when the first branch's weight is one it left as written — a weight it could not read as a
+  positive literal, and so did not turn into a knob — because then the positive summand it can point
+  at is not the head one. -/
+theorem Tuning.sum_map_fst_pos_of_mem {β : Type u} (θ : Tuning) (i d : Nat) (g : β)
+    (gs : List (Nat × β)) (h : (θ.weight i d, g) ∈ gs) :
+    0 < List.sum (List.map Prod.fst gs) := by
+  induction gs with
+  | nil => cases h
+  | cons p ps ih =>
+    simp only [List.map_cons, List.sum_cons]
+    cases h with
+    | head =>
+      have := Tuning.weight_pos θ i d
+      omega
+    | tail _ h' =>
+      have := ih h'
+      omega

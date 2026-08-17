@@ -35,9 +35,32 @@ the attribute emits:
 
 ## Conventions
 
-- **Weights must be positive `Nat` literals.**  A literal `0` is rejected: a zero weight removes its
-  branch from the generator's support, breaking `IsSoundAndComplete` (see `Basalt.Tuning`).  A zero
-  entry in a *runtime* `θ` cannot do the same damage — `Tuning.weight` clamps to `1`.
+- **A literal `0` weight is rejected.**  A zero weight removes its branch from the generator's
+  support, breaking `IsSoundAndComplete` (see `Basalt.Tuning`), and a branch that is dead on every
+  input is almost always a mistake rather than an intention.  A zero entry in a *runtime* `θ` cannot
+  do the same damage — `Tuning.weight` clamps to `1`.
+- **A weight the attribute cannot read is left as written, not rejected.**  Only weights it can
+  evaluate to a positive `Nat` literal become knobs; anything else keeps exactly the weight the
+  source gave it and consumes no schedule entry.  The idiom this exists for is pruning a branch whose
+  support is empty on the current input:
+
+  ```lean
+  let wExit := if labels.isEmpty then 0 else 1   -- no enclosing label ⇒ `exit` is unreachable
+  frequency [(4, cmd), (wExit, exit), (2, loop), …] hw
+  ```
+
+  Such a weight has no literal to record in `<def>.defaults`, and clamping it to `≥ 1` would
+  re-enable a branch the author had proved unreachable.  Leaving it alone keeps the set of
+  positively-weighted branches identical under every `θ` — which is exactly the θ-invariance that
+  makes tuning safe — while the branches *around* it stay tunable.  `Site.fixed` records which
+  branches were left alone, so `#eval <def>.sites` still shows the whole site.  If no weight at a
+  site is readable there is nothing to tune, and the `frequency` is left untouched rather than
+  reported as an error.
+- **The branch list may be `let`-bound.**  A literal is required, but it need not be written at the
+  `frequency` call: `let gs := […]; … ; frequency gs hw` — the natural style once the list is long
+  enough to want a name, and once its side condition wants a `have` — works, and so does a weight
+  with its own `let`.  Local `let`s are expanded (zeta) in the branch list before the weights are
+  read; see `branchListElems?`.
 - **Site names** are `<defName>.site<i>`, numbered outside-in in traversal order.
 - **Depth**: if a `Nat` binder named `depth` is in scope at a site, that site reads its weights at
   that depth; otherwise at depth `0`.  Use `@[tunable (depth := lvl)]` when the binder is named
@@ -94,6 +117,36 @@ private partial def listLitElems? (e : Expr) : Option (List Expr) :=
     (listLitElems? args[2]!).map (args[1]! :: ·)
   else none
 
+/-- Replace every local `let`-bound variable in `e` by its value, recursively.
+
+Like `Lean.Meta.zetaReduce`, but it also looks through *nondependent* `let`s, whose values
+`LocalDecl.value?` hides by default — which is what a plain `let gs := […]` in a generator body
+elaborates to. -/
+private partial def zetaExpandLocals (e : Expr) : MetaM Expr :=
+  Meta.transform e (usedLetOnly := true) (pre := fun e => do
+    let .fvar fvarId := e | return .continue
+    let some localDecl := (← getLCtx).find? fvarId | return .done e
+    let some value := localDecl.value? (allowNondep := true) | return .done e
+    return .visit (← instantiateMVars value))
+
+/-- The `(weight, generator)` elements of a `frequency`'s branch list.
+
+The list has to be a literal for the weights to be collectable, but it does not have to be *written*
+inline: once a branch list is long enough to want a name, the natural style is
+
+```lean
+let gs : List (Nat × (Unit → G α)) := [(4, …), (1, …), …]
+have hw : 0 < List.sum (List.map Prod.fst gs) := by simp [gs]
+frequency gs hw
+```
+
+which hands `frequency` an fvar. So when the argument is not already a literal, expand the local
+`let`s inside it and look again. Only this argument is expanded; the rest of the body keeps its
+`let`s, and the expansion is a zeta reduction, so `tuned_defaults` still holds by `rfl`. -/
+private def branchListElems? (e : Expr) : MetaM (Option (List Expr)) := do
+  if let some elems := listLitElems? e then return some elems
+  return listLitElems? (← zetaExpandLocals e)
+
 /-- The depth expression for a site: the innermost `Nat` local named `ctx.depthName`, or `0`. -/
 private def siteDepth (ctx : TuneCtx) : MetaM Expr := do
   let d? ← (← getLCtx).findDeclRevM? fun decl => do
@@ -149,6 +202,34 @@ private def inlineAux? (declName : Name) (e : Expr) : MetaM (Option Expr) := do
   if (val.find? (·.isConstOf n)).isSome then return none
   unfoldDefinition? e
 
+/-- `Lean.Order.monotone g` with `g` replaced by `f'`.
+
+`monotone`'s function is its last argument (`{α} [PartialOrder α] {β} [PartialOrder β] (f)`), and
+keying on that position rather than on syntactic equality with the original functional is what makes
+this robust to `partial_fixpoint` stating the hypothesis about a definitionally-equal variant of the
+body. The order instances are reused from the original type. -/
+private def replaceMonotoneFn? (monoTy f' : Expr) : Option Expr := do
+  guard (monoTy.isAppOfArity ``Lean.Order.monotone 5)
+  return mkAppN monoTy.getAppFn (monoTy.getAppArgs.set! 4 f')
+
+/-- Drop `let`s whose variable is no longer used. Rewriting a `frequency` leaves the `let` that bound
+its branch list, and the `have` that bound its side condition, dangling; `Monotonicity.solveMono` has
+no reason to look through those, so the tuned `partial_fixpoint` functional is tidied before its
+monotonicity is proved. Dropping an unused `let` is definitional, so `tuned_defaults` is unaffected. -/
+private def dropUnusedLets (e : Expr) : MetaM Expr :=
+  Meta.transform e (usedLetOnly := true)
+
+/-- `a ∈ l` for the element of the literal list `l` at position `i`, as a term. -/
+private def mkListMemProof (elemTy : Expr) (elems : List Expr) (i : Nat) : MetaM Expr := do
+  let some a := elems[i]? | throwError "tunable: internal error: no branch at position {i}"
+  let rec go (js : List Expr) (i : Nat) : MetaM Expr := do
+    match js, i with
+    | _ :: tl, 0 => mkAppOptM ``List.Mem.head #[elemTy, a, ← mkListLit elemTy tl]
+    | b :: tl, k + 1 =>
+      mkAppOptM ``List.Mem.tail #[elemTy, a, b, ← mkListLit elemTy tl, ← go tl k]
+    | [], _ => throwError "tunable: internal error: membership position out of range"
+  go elems i
+
 mutual
 
 /-- Rewrite every `frequency` under `e`.  `pre` handles the three things that are not leaf rewrites:
@@ -170,12 +251,18 @@ recursive occurrences inside it need no rewriting. -/
 private partial def tuneFix (ctx : TuneCtx) (e : Expr) : TuneM Expr := do
   let args := e.getAppArgs
   let f := args[2]!
-  let f' ← tune ctx f
+  let f' ← dropUnusedLets (← tune ctx f)
   if f' == f then
     -- no site inside; leave the fix (and its monotonicity proof) untouched
     return mkAppN e.getAppFn (← args.mapIdxM fun i a => if i < 4 then pure a else tune ctx a)
+  -- `hmono`'s type is `monotone g` for a `g` only *definitionally* equal to `f`: with a `let`-bound
+  -- branch list, `partial_fixpoint` states it about a zeta-reduced form of the body. Substituting for
+  -- `f` syntactically would then silently no-op and we would prove — and embed — monotonicity of the
+  -- untuned functional, which the kernel rejects. Take `monotone`'s function argument by position.
   let monoTy ← inferType args[3]!
-  let monoTy' := monoTy.replace fun x => if x == f then some f' else none
+  let some monoTy' := replaceMonotoneFn? monoTy f'
+    | throwError "tunable: `{ctx.declName}`'s `partial_fixpoint` monotonicity hypothesis is not of \
+        the form `Lean.Order.monotone f`:{indentExpr monoTy}"
   let hmono ← mkFreshExprMVar monoTy'
   try
     Monotonicity.solveMono (goal := hmono.mvarId!)
@@ -186,16 +273,36 @@ private partial def tuneFix (ctx : TuneCtx) (e : Expr) : TuneM Expr := do
   let args ← args.mapIdxM fun i a => if i < 4 then pure a else tune ctx a
   return mkAppN e.getAppFn ((args.set! 2 f').set! 3 (← instantiateMVars hmono))
 
-/-- One `frequency` site: literal weights become `Tuning.weight θ (offset + j) d` reads, and the
-positivity side condition is replaced by one that holds for every `θ`.  The site is recorded
-*before* its branches are traversed, so offsets — and hence site names — run outside-in. -/
+/-- One `frequency` site: each weight the attribute can read as a positive `Nat` literal becomes a
+`Tuning.weight θ i d` read, and the positivity side condition is replaced by one that holds for every
+`θ`.  The site is recorded *before* its branches are traversed, so offsets — and hence site names —
+run outside-in.
+
+A weight it *cannot* read that way is left exactly as written, and consumes no schedule slot: it is
+not a knob.  Two kinds arise, and leaving them alone is right for both.
+
+* A literal `0`.  Such a branch is outside the generator's support (see `SPMF.support_frequency`), so
+  turning it into a `Tuning.weight` read — which clamps to `≥ 1` — would *add* to the support and
+  break the θ-invariance that makes tuning safe.  Left as `0`, it stays out under every `θ`.
+* A weight computed from the generator's arguments, `if xs.isEmpty then 0 else 1` being the idiom for
+  pruning a branch whose support is empty on that input.  There is no literal to record in
+  `<def>.defaults`, and clamping it to `≥ 1` would re-enable a branch the author proved unreachable.
+
+So the rule is one rule: the attribute tunes the weights it can account for and leaves the rest
+untouched, which keeps `<def>.defaults` a closed term, keeps `tuned_defaults` an `Eq.refl`, and keeps
+the set of positively-weighted branches identical under every `θ`.  `Site.fixed` records which
+branches were left alone, so `#eval <def>.sites` still shows the whole picture.
+
+If *no* weight at a site is readable there is nothing to tune, and the `frequency` is left untouched
+rather than reported as an error — a generator all of whose weights are computed is simply not
+tunable at that site. -/
 private partial def tuneFrequency (ctx : TuneCtx) (e : Expr) : TuneM Expr := do
   let args := e.getAppArgs
   let monad := args[0]!
   let α := args[1]!
   let inst := args[2]!
   let gs := args[3]!
-  let some elems := listLitElems? gs
+  let some elems ← branchListElems? gs
     | throwError "tunable: `{ctx.declName}` has a `frequency` whose branch list is not a literal \
         list of `(weight, generator)` pairs — the weights have to be visible to be collected"
   if elems.isEmpty then
@@ -206,35 +313,51 @@ private partial def tuneFrequency (ctx : TuneCtx) (e : Expr) : TuneM Expr := do
   let mut gens : Array Expr := #[]
   let mut defaults : Array (Nat × Nat) := #[]
   let mut holes : Array Nat := #[]
+  let mut fixed : Array Nat := #[]
+  -- position (in the branch list) and schedule index of the first branch that became a knob; the
+  -- positivity proof points at that one, and it need not be the head
+  let mut firstKnob : Option (Nat × Nat) := none
   for (elem, j) in elems.zipIdx do
     let eargs := elem.getAppArgs
     unless elem.getAppFn.isConstOf ``Prod.mk && eargs.size == 4 do
       throwError "tunable: `{ctx.declName}` has a `frequency` branch that is not a literal \
         `(weight, generator)` pair:{indentExpr elem}"
-    let some w := eargs[2]!.nat?
-      | throwError "tunable: weights must be `Nat` literals — they become the entries of \
-          `{ctx.declName}.defaults`; got:{indentExpr eargs[2]!}"
-    if w == 0 then
+    -- a weight given its own `let` is fine too, for the same reason the branch list may have one
+    let w? ← (do
+      if let some w := eargs[2]!.nat? then return some w
+      return (← zetaExpandLocals eargs[2]!).nat?)
+    if w? == some 0 then
       throwError "tunable: a literal weight of 0 is rejected: a zero weight removes its branch \
         from the generator's support (see `SPMF.support_frequency`), breaking support-completeness \
         (`IsSoundAndComplete`). To prune a branch, remove it from the source instead."
-    defaults := defaults.push (w, 0)
+    match w? with
+    | some w =>
+      let i := offset + defaults.size
+      if firstKnob.isNone then firstKnob := some (j, i)
+      defaults := defaults.push (w, 0)
+      weights := weights.push (← mkAppM ``Tuning.weight #[ctx.θ, mkNatLit i, d])
+    | none =>
+      fixed := fixed.push j
+      weights := weights.push eargs[2]!
     holes := holes.push (← branchHoles ctx monad eargs[3]!)
-    weights := weights.push (← mkAppM ``Tuning.weight #[ctx.θ, mkNatLit (offset + j), d])
     gens := gens.push eargs[3]!
+  let some (knobPos, knobIdx) := firstKnob
+    | -- nothing readable here; leave this `frequency` (and its side condition) exactly as it is
+      return mkAppN e.getAppFn (#[monad, α, inst, gs, args[4]!]
+        ++ (← (args.extract 5 args.size).mapM (tune ctx)))
   let siteName := ctx.declName ++ Name.mkSimple s!"site{(← get).sites.size}"
   modify fun st => { st with
-    nextOffset := offset + elems.length
+    nextOffset := offset + defaults.size
     defaults := st.defaults ++ defaults
-    sites := st.sites.push ⟨siteName, offset, elems.length, holes⟩ }
+    sites := st.sites.push ⟨siteName, offset, defaults.size, holes, fixed⟩ }
   let tunedGens ← gens.mapM (tune ctx)
   let genTy ← mkArrow (mkConst ``Unit) (mkApp monad α)
   let prodTy ← mkAppM ``Prod #[mkConst ``Nat, genTy]
   let pairs ← (weights.zip tunedGens).toList.mapM fun (w, g) => mkAppM ``Prod.mk #[w, g]
   let gs' ← mkListLit prodTy pairs
-  let tl ← mkListLit prodTy pairs.tail
-  let h' ← mkAppOptM ``Tuning.sum_map_fst_pos
-    #[genTy, ctx.θ, mkNatLit offset, d, tunedGens[0]!, tl]
+  let h' ← mkAppOptM ``Tuning.sum_map_fst_pos_of_mem
+    #[genTy, ctx.θ, mkNatLit knobIdx, d, tunedGens[knobPos]!, gs',
+      ← mkListMemProof prodTy pairs knobPos]
   let rest ← (args.extract 5 args.size).mapM (tune ctx)
   return mkAppN e.getAppFn (#[monad, α, inst, gs', h'] ++ rest)
 
@@ -253,7 +376,8 @@ private def mkTuningLit (entries : Array (Nat × Nat)) : MetaM Expr := do
 /-- `#[⟨name, offset, arity, holes⟩, …] : Array Site` as a closed term. -/
 private def mkSitesLit (sites : Array Site) : MetaM Expr := do
   let elems := sites.toList.map fun s =>
-    mkAppN (mkConst ``Site.mk) #[toExpr s.name, toExpr s.offset, toExpr s.arity, toExpr s.holes]
+    mkAppN (mkConst ``Site.mk)
+      #[toExpr s.name, toExpr s.offset, toExpr s.arity, toExpr s.holes, toExpr s.fixed]
   mkAppM ``List.toArray #[← mkListLit (mkConst ``Site) elems]
 
 /-- Tune one declaration's body: introduce `θ` after the first `k` binders of `type`, rewrite the
@@ -270,7 +394,11 @@ private def tuneBody (declName : Name) (depthName? : Option Name) (type value : 
             depthName := depthName?.getD `depth
             depthExplicit := depthName?.isSome
             outer := xs.map (·.fvarId!) }
-        mkLambdaFVars (xs.push θ) (← tune ctx (value.beta xs))
+        -- Rewriting a `frequency` orphans the `let` that bound its branch list and the `have` that
+        -- bound its side condition; without this the emitted body carries a dead copy of every
+        -- branch list, doubling the term. Dropping an unused `let` is definitional, so
+        -- `tuned_defaults` is unaffected.
+        mkLambdaFVars (xs.push θ) (← dropUnusedLets (← tune ctx (value.beta xs)))
 
 /-- Executable code for a recursive definition comes from its `_unsafe_rec` companion, looked up by
 name, so the tuned generator needs its own.  Recursion there is a self-reference to a constant rather

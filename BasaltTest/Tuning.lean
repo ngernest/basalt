@@ -50,7 +50,7 @@ example (lo hi : Nat) (t : BST.Tree Nat) :
 /-! ## 4. The site table -/
 
 /--
-info: #[{ name := `BST.Tree.genWeightedBST.site0, offset := 0, arity := 2, holes := #[0, 2] }]
+info: #[{ name := `BST.Tree.genWeightedBST.site0, offset := 0, arity := 2, holes := #[0, 2], fixed := #[] }]
 -/
 #guard_msgs in
 #eval Tree.genWeightedBST.sites
@@ -140,7 +140,7 @@ def genTree [Gen G] (depth : Nat) : G (BST.Tree Nat) :=
 partial_fixpoint
 
 /-- One site, positionally named, with holes `#[0, 2]`. -/
-example : genTree.sites = #[⟨`TunableExamples.genTree.site0, 0, 2, #[0, 2]⟩] := rfl
+example : genTree.sites = #[⟨`TunableExamples.genTree.site0, 0, 2, #[0, 2], #[]⟩] := rfl
 
 /-- `tuned_defaults` is definitional for depth-threaded generators too. -/
 example [Gen G] (depth : Nat) :
@@ -253,7 +253,7 @@ def genStruct [Gen G] (size : Nat) : G (BST.Tree Nat) :=
 
 /-- Structural recursion hands its recursive results to the branch as a `below`
     bundle; the two projections of it are the two holes. -/
-example : genStruct.sites = #[⟨`TunableExamples.genStruct.site0, 0, 2, #[0, 2]⟩] := rfl
+example : genStruct.sites = #[⟨`TunableExamples.genStruct.site0, 0, 2, #[0, 2], #[]⟩] := rfl
 
 example [Gen G] (size : Nat) :
     (genStruct.tuned genStruct.defaults size : G (BST.Tree Nat)) = genStruct size :=
@@ -275,7 +275,7 @@ decreasing_by all_goals omega
 
 /-- Well-founded recursion passes an `ih` landing in the generator's own monad;
     the two applications of it are the two holes. -/
-example : genWF.sites = #[⟨`TunableExamples.genWF.site0, 0, 2, #[0, 2]⟩] := rfl
+example : genWF.sites = #[⟨`TunableExamples.genWF.site0, 0, 2, #[0, 2], #[]⟩] := rfl
 
 example [Gen G] (fuel : Nat) :
     (genWF.tuned genWF.defaults fuel : G (BST.Tree Nat)) = genWF fuel :=
@@ -309,6 +309,91 @@ info: genStruct.tuned ⟨#[(5, 0), (1, 0)]⟩ 4 — 200 draws (seed 0, fuel 1000
 -/
 #guard_msgs in
 #genstats (draws := 200) genStruct.tuned ⟨#[(5, 0), (1, 0)]⟩ 4
+
+/-! ## 6b. The branch list may be `let`-bound
+
+A literal branch list is required, but it does not have to be written at the
+`frequency` call. Once a list is long enough to want a name — and once its side
+condition wants a `have` rather than an inline tactic block — the natural style
+binds it first, which hands `frequency` an fvar. Local `let`s are expanded in the
+branch list before the weights are read, so this is tunable too. -/
+
+@[tunable]
+def genLetBound [Gen G] (depth : Nat) : G (BST.Tree Nat) :=
+  let gs : List (Nat × (Unit → G (BST.Tree Nat))) :=
+    [ (1, fun () => pure .leaf),
+      (2, fun () => do
+        let l ← genLetBound (depth + 1)
+        let r ← genLetBound (depth + 1)
+        return .node l 0 r) ]
+  have hw : 0 < List.sum (List.map Prod.fst gs) := by
+    simp only [gs, List.map_cons, List.map_nil, List.sum_cons, List.sum_nil]; omega
+  frequency gs hw
+partial_fixpoint
+
+example : genLetBound.sites = #[⟨`TunableExamples.genLetBound.site0, 0, 2, #[0, 2], #[]⟩] := rfl
+
+example : genLetBound.defaults = ⟨#[(1, 0), (2, 0)]⟩ := rfl
+
+/-- Expanding the `let` is a zeta reduction, so `tuned_defaults` is still `Eq.refl`. -/
+example [Gen G] (depth : Nat) :
+    (genLetBound.tuned genLetBound.defaults depth : G (BST.Tree Nat)) = genLetBound depth :=
+  genLetBound.tuned_defaults depth
+
+/-- A weight with its own `let` is read the same way. -/
+@[tunable]
+def genLetWeight [Gen G] : G Nat :=
+  let w := 7
+  frequency [(w, fun _ => pure 0), (1, fun _ => pure 1)] (by simp)
+
+example : genLetWeight.defaults = ⟨#[(7, 0), (1, 0)]⟩ := rfl
+
+/-! ## 6c. Weights the attribute cannot read are left as written
+
+Only a weight that evaluates to a positive `Nat` literal becomes a knob. A weight computed from the
+generator's arguments keeps exactly the weight the source gave it and consumes no schedule entry —
+the branches around it stay tunable. The idiom this exists for is pruning a branch whose support is
+empty on the current input, where clamping the weight to `≥ 1` would re-enable something the author
+proved unreachable. -/
+
+@[tunable]
+def genPruned [Gen G] (xs : List String) : G Nat :=
+  let wEmpty := if xs.isEmpty then 0 else 1
+  let gs : List (Nat × (Unit → G Nat)) :=
+    [ (4, fun () => pure 0),
+      (wEmpty, fun () => pure 1),
+      (2, fun () => pure 2) ]
+  have hw : 0 < List.sum (List.map Prod.fst gs) := by
+    simp only [gs, List.map_cons, List.map_nil, List.sum_cons, List.sum_nil]; omega
+  frequency gs hw
+
+/-! Branch 1's weight was left alone, so the site has three branches (`holes.size`) but only two
+knobs (`arity`), at flat indices 0 and 1. -/
+
+/--
+info: #[{ name := `TunableExamples.genPruned.site0, offset := 0, arity := 2, holes := #[0, 0, 0], fixed := #[1] }]
+-/
+#guard_msgs in
+#eval genPruned.sites
+
+/-- `defaults` records only the knobs — it stays a closed term, which is what it has to be. -/
+example : genPruned.defaults = ⟨#[(4, 0), (2, 0)]⟩ := rfl
+
+/-- And `tuned_defaults` is still `Eq.refl`: the fixed weight is unchanged and each knob reduces to
+    the literal it came from. -/
+example [Gen G] (xs : List String) :
+    (genPruned.tuned genPruned.defaults xs : G Nat) = genPruned xs :=
+  genPruned.tuned_defaults xs
+
+/-! No `θ` can resurrect the pruned branch, because its weight is not a `Tuning` read at all. Drawn
+at `xs = []` under a `θ` that maxes out both knobs, branch 1's value `1` never appears — so the branch
+stays out of the support exactly when the author intended, and any `IsSoundAndComplete` result
+survives every tuning. -/
+
+#guard
+  (GenStats.runDraws (genPruned.tuned ⟨#[(1, 0), (1, 0)]⟩ [] : GenStats.StatGen Nat)
+      { draws := 100 }).all
+    (fun r => match r with | .ok (1, _) => false | _ => true)
 
 /-! ## 7. Naming the depth binder
 
