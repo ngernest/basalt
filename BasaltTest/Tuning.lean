@@ -310,6 +310,76 @@ info: genStruct.tuned ⟨#[(5, 0), (1, 0)]⟩ 4 — 200 draws (seed 0, fuel 1000
 #guard_msgs in
 #genstats (draws := 200) genStruct.tuned ⟨#[(5, 0), (1, 0)]⟩ 4
 
+/-! ## 6b. The branch list may be `let`-bound
+
+A literal branch list is required, but it does not have to be written at the
+`frequency` call. Once a list is long enough to want a name — and once its side
+condition wants a `have` rather than an inline tactic block — the natural style
+binds it first, which hands `frequency` an fvar. Local `let`s are expanded in the
+branch list before the weights are read, so this is tunable too. -/
+
+@[tunable]
+def genLetBound [Gen G] (depth : Nat) : G (BST.Tree Nat) :=
+  let gs : List (Nat × (Unit → G (BST.Tree Nat))) :=
+    [ (1, fun () => pure .leaf),
+      (2, fun () => do
+        let l ← genLetBound (depth + 1)
+        let r ← genLetBound (depth + 1)
+        return .node l 0 r) ]
+  have hw : 0 < List.sum (List.map Prod.fst gs) := by
+    simp only [gs, List.map_cons, List.map_nil, List.sum_cons, List.sum_nil]; omega
+  frequency gs hw
+partial_fixpoint
+
+example : genLetBound.sites = #[⟨`TunableExamples.genLetBound.site0, 0, 2, #[0, 2]⟩] := rfl
+
+example : genLetBound.defaults = ⟨#[(1, 0), (2, 0)]⟩ := rfl
+
+/-- Expanding the `let` is a zeta reduction, so `tuned_defaults` is still `Eq.refl`. -/
+example [Gen G] (depth : Nat) :
+    (genLetBound.tuned genLetBound.defaults depth : G (BST.Tree Nat)) = genLetBound depth :=
+  genLetBound.tuned_defaults depth
+
+/-- A weight with its own `let` is read the same way. -/
+@[tunable]
+def genLetWeight [Gen G] : G Nat :=
+  let w := 7
+  frequency [(w, fun _ => pure 0), (1, fun _ => pure 1)] (by simp)
+
+example : genLetWeight.defaults = ⟨#[(7, 0), (1, 0)]⟩ := rfl
+
+/-! What is *not* accepted is a weight that depends on runtime data: it has no value to record in
+`defaults`. The `let` is expanded first, so the error names the offending expression rather than
+blaming the list. Pruning a branch on runtime data means choosing between two literal branch lists,
+not between two weights. -/
+
+/--
+error: tunable: weights must be `Nat` literals — they become the entries of `TunableExamples.genDataWeight.defaults`; got:
+  if xs.isEmpty = true then 0 else 1
+-/
+#guard_msgs in
+@[tunable]
+def genDataWeight [Gen G] (xs : List String) : G Nat :=
+  let w := if xs.isEmpty then 0 else 1
+  let gs : List (Nat × (Unit → G Nat)) := [(4, fun () => pure 0), (w, fun () => pure 1)]
+  have hw : 0 < List.sum (List.map Prod.fst gs) := by
+    simp only [gs, List.map_cons, List.map_nil, List.sum_cons, List.sum_nil]; omega
+  frequency gs hw
+
+/-- The structural form of the same pruning *is* tunable: one literal list per case, hence one site
+    per case. Note that a given branch's flat index differs between them — `pure 0` is index `0` in
+    the empty case and index `1` in the non-empty one — so a `Tuning` has to address each. -/
+@[tunable]
+def genStructuralPrune [Gen G] (xs : List String) : G Nat :=
+  if xs.isEmpty then
+    frequency [(4, fun () => pure 0)] (by simp)
+  else
+    frequency [(1, fun () => pure 1), (4, fun () => pure 0)] (by simp)
+
+example : genStructuralPrune.sites =
+    #[⟨`TunableExamples.genStructuralPrune.site0, 0, 1, #[0]⟩,
+      ⟨`TunableExamples.genStructuralPrune.site1, 1, 2, #[0, 0]⟩] := rfl
+
 /-! ## 7. Naming the depth binder
 
 `depth` is the default; `(depth := …)` names any other `Nat` binder. -/

@@ -38,6 +38,13 @@ the attribute emits:
 - **Weights must be positive `Nat` literals.**  A literal `0` is rejected: a zero weight removes its
   branch from the generator's support, breaking `IsSoundAndComplete` (see `Basalt.Tuning`).  A zero
   entry in a *runtime* `θ` cannot do the same damage — `Tuning.weight` clamps to `1`.
+- **The branch list may be `let`-bound.**  A literal is required, but it need not be written at the
+  `frequency` call: `let gs := […]; … ; frequency gs hw` — the natural style once the list is long
+  enough to want a name, and once its side condition wants a `have` — works, and so does a weight
+  with its own `let`.  Local `let`s are expanded (zeta) in the branch list before the weights are
+  read; see `branchListElems?`.  A weight that genuinely depends on runtime data (`if xs.isEmpty
+  then 0 else 1`) is still rejected, since it has no value to record in `<def>.defaults` — to make
+  such a generator tunable, choose between two literal branch lists rather than between two weights.
 - **Site names** are `<defName>.site<i>`, numbered outside-in in traversal order.
 - **Depth**: if a `Nat` binder named `depth` is in scope at a site, that site reads its weights at
   that depth; otherwise at depth `0`.  Use `@[tunable (depth := lvl)]` when the binder is named
@@ -94,6 +101,36 @@ private partial def listLitElems? (e : Expr) : Option (List Expr) :=
     (listLitElems? args[2]!).map (args[1]! :: ·)
   else none
 
+/-- Replace every local `let`-bound variable in `e` by its value, recursively.
+
+Like `Lean.Meta.zetaReduce`, but it also looks through *nondependent* `let`s, whose values
+`LocalDecl.value?` hides by default — which is what a plain `let gs := […]` in a generator body
+elaborates to. -/
+private partial def zetaExpandLocals (e : Expr) : MetaM Expr :=
+  Meta.transform e (usedLetOnly := true) (pre := fun e => do
+    let .fvar fvarId := e | return .continue
+    let some localDecl := (← getLCtx).find? fvarId | return .done e
+    let some value := localDecl.value? (allowNondep := true) | return .done e
+    return .visit (← instantiateMVars value))
+
+/-- The `(weight, generator)` elements of a `frequency`'s branch list.
+
+The list has to be a literal for the weights to be collectable, but it does not have to be *written*
+inline: once a branch list is long enough to want a name, the natural style is
+
+```lean
+let gs : List (Nat × (Unit → G α)) := [(4, …), (1, …), …]
+have hw : 0 < List.sum (List.map Prod.fst gs) := by simp [gs]
+frequency gs hw
+```
+
+which hands `frequency` an fvar. So when the argument is not already a literal, expand the local
+`let`s inside it and look again. Only this argument is expanded; the rest of the body keeps its
+`let`s, and the expansion is a zeta reduction, so `tuned_defaults` still holds by `rfl`. -/
+private def branchListElems? (e : Expr) : MetaM (Option (List Expr)) := do
+  if let some elems := listLitElems? e then return some elems
+  return listLitElems? (← zetaExpandLocals e)
+
 /-- The depth expression for a site: the innermost `Nat` local named `ctx.depthName`, or `0`. -/
 private def siteDepth (ctx : TuneCtx) : MetaM Expr := do
   let d? ← (← getLCtx).findDeclRevM? fun decl => do
@@ -149,6 +186,23 @@ private def inlineAux? (declName : Name) (e : Expr) : MetaM (Option Expr) := do
   if (val.find? (·.isConstOf n)).isSome then return none
   unfoldDefinition? e
 
+/-- `Lean.Order.monotone g` with `g` replaced by `f'`.
+
+`monotone`'s function is its last argument (`{α} [PartialOrder α] {β} [PartialOrder β] (f)`), and
+keying on that position rather than on syntactic equality with the original functional is what makes
+this robust to `partial_fixpoint` stating the hypothesis about a definitionally-equal variant of the
+body. The order instances are reused from the original type. -/
+private def replaceMonotoneFn? (monoTy f' : Expr) : Option Expr := do
+  guard (monoTy.isAppOfArity ``Lean.Order.monotone 5)
+  return mkAppN monoTy.getAppFn (monoTy.getAppArgs.set! 4 f')
+
+/-- Drop `let`s whose variable is no longer used. Rewriting a `frequency` leaves the `let` that bound
+its branch list, and the `have` that bound its side condition, dangling; `Monotonicity.solveMono` has
+no reason to look through those, so the tuned `partial_fixpoint` functional is tidied before its
+monotonicity is proved. Dropping an unused `let` is definitional, so `tuned_defaults` is unaffected. -/
+private def dropUnusedLets (e : Expr) : MetaM Expr :=
+  Meta.transform e (usedLetOnly := true)
+
 mutual
 
 /-- Rewrite every `frequency` under `e`.  `pre` handles the three things that are not leaf rewrites:
@@ -170,12 +224,18 @@ recursive occurrences inside it need no rewriting. -/
 private partial def tuneFix (ctx : TuneCtx) (e : Expr) : TuneM Expr := do
   let args := e.getAppArgs
   let f := args[2]!
-  let f' ← tune ctx f
+  let f' ← dropUnusedLets (← tune ctx f)
   if f' == f then
     -- no site inside; leave the fix (and its monotonicity proof) untouched
     return mkAppN e.getAppFn (← args.mapIdxM fun i a => if i < 4 then pure a else tune ctx a)
+  -- `hmono`'s type is `monotone g` for a `g` only *definitionally* equal to `f`: with a `let`-bound
+  -- branch list, `partial_fixpoint` states it about a zeta-reduced form of the body. Substituting for
+  -- `f` syntactically would then silently no-op and we would prove — and embed — monotonicity of the
+  -- untuned functional, which the kernel rejects. Take `monotone`'s function argument by position.
   let monoTy ← inferType args[3]!
-  let monoTy' := monoTy.replace fun x => if x == f then some f' else none
+  let some monoTy' := replaceMonotoneFn? monoTy f'
+    | throwError "tunable: `{ctx.declName}`'s `partial_fixpoint` monotonicity hypothesis is not of \
+        the form `Lean.Order.monotone f`:{indentExpr monoTy}"
   let hmono ← mkFreshExprMVar monoTy'
   try
     Monotonicity.solveMono (goal := hmono.mvarId!)
@@ -195,7 +255,7 @@ private partial def tuneFrequency (ctx : TuneCtx) (e : Expr) : TuneM Expr := do
   let α := args[1]!
   let inst := args[2]!
   let gs := args[3]!
-  let some elems := listLitElems? gs
+  let some elems ← branchListElems? gs
     | throwError "tunable: `{ctx.declName}` has a `frequency` whose branch list is not a literal \
         list of `(weight, generator)` pairs — the weights have to be visible to be collected"
   if elems.isEmpty then
@@ -211,7 +271,10 @@ private partial def tuneFrequency (ctx : TuneCtx) (e : Expr) : TuneM Expr := do
     unless elem.getAppFn.isConstOf ``Prod.mk && eargs.size == 4 do
       throwError "tunable: `{ctx.declName}` has a `frequency` branch that is not a literal \
         `(weight, generator)` pair:{indentExpr elem}"
-    let some w := eargs[2]!.nat?
+    -- a weight given its own `let` is fine too, for the same reason the branch list may have one
+    let some w ← (do
+        if let some w := eargs[2]!.nat? then return some w
+        return (← zetaExpandLocals eargs[2]!).nat?)
       | throwError "tunable: weights must be `Nat` literals — they become the entries of \
           `{ctx.declName}.defaults`; got:{indentExpr eargs[2]!}"
     if w == 0 then
