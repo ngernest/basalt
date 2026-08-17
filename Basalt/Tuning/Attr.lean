@@ -35,16 +35,32 @@ the attribute emits:
 
 ## Conventions
 
-- **Weights must be positive `Nat` literals.**  A literal `0` is rejected: a zero weight removes its
-  branch from the generator's support, breaking `IsSoundAndComplete` (see `Basalt.Tuning`).  A zero
-  entry in a *runtime* `θ` cannot do the same damage — `Tuning.weight` clamps to `1`.
+- **A literal `0` weight is rejected.**  A zero weight removes its branch from the generator's
+  support, breaking `IsSoundAndComplete` (see `Basalt.Tuning`), and a branch that is dead on every
+  input is almost always a mistake rather than an intention.  A zero entry in a *runtime* `θ` cannot
+  do the same damage — `Tuning.weight` clamps to `1`.
+- **A weight the attribute cannot read is left as written, not rejected.**  Only weights it can
+  evaluate to a positive `Nat` literal become knobs; anything else keeps exactly the weight the
+  source gave it and consumes no schedule entry.  The idiom this exists for is pruning a branch whose
+  support is empty on the current input:
+
+  ```lean
+  let wExit := if labels.isEmpty then 0 else 1   -- no enclosing label ⇒ `exit` is unreachable
+  frequency [(4, cmd), (wExit, exit), (2, loop), …] hw
+  ```
+
+  Such a weight has no literal to record in `<def>.defaults`, and clamping it to `≥ 1` would
+  re-enable a branch the author had proved unreachable.  Leaving it alone keeps the set of
+  positively-weighted branches identical under every `θ` — which is exactly the θ-invariance that
+  makes tuning safe — while the branches *around* it stay tunable.  `Site.fixed` records which
+  branches were left alone, so `#eval <def>.sites` still shows the whole site.  If no weight at a
+  site is readable there is nothing to tune, and the `frequency` is left untouched rather than
+  reported as an error.
 - **The branch list may be `let`-bound.**  A literal is required, but it need not be written at the
   `frequency` call: `let gs := […]; … ; frequency gs hw` — the natural style once the list is long
   enough to want a name, and once its side condition wants a `have` — works, and so does a weight
   with its own `let`.  Local `let`s are expanded (zeta) in the branch list before the weights are
-  read; see `branchListElems?`.  A weight that genuinely depends on runtime data (`if xs.isEmpty
-  then 0 else 1`) is still rejected, since it has no value to record in `<def>.defaults` — to make
-  such a generator tunable, choose between two literal branch lists rather than between two weights.
+  read; see `branchListElems?`.
 - **Site names** are `<defName>.site<i>`, numbered outside-in in traversal order.
 - **Depth**: if a `Nat` binder named `depth` is in scope at a site, that site reads its weights at
   that depth; otherwise at depth `0`.  Use `@[tunable (depth := lvl)]` when the binder is named
@@ -203,6 +219,17 @@ monotonicity is proved. Dropping an unused `let` is definitional, so `tuned_defa
 private def dropUnusedLets (e : Expr) : MetaM Expr :=
   Meta.transform e (usedLetOnly := true)
 
+/-- `a ∈ l` for the element of the literal list `l` at position `i`, as a term. -/
+private def mkListMemProof (elemTy : Expr) (elems : List Expr) (i : Nat) : MetaM Expr := do
+  let some a := elems[i]? | throwError "tunable: internal error: no branch at position {i}"
+  let rec go (js : List Expr) (i : Nat) : MetaM Expr := do
+    match js, i with
+    | _ :: tl, 0 => mkAppOptM ``List.Mem.head #[elemTy, a, ← mkListLit elemTy tl]
+    | b :: tl, k + 1 =>
+      mkAppOptM ``List.Mem.tail #[elemTy, a, b, ← mkListLit elemTy tl, ← go tl k]
+    | [], _ => throwError "tunable: internal error: membership position out of range"
+  go elems i
+
 mutual
 
 /-- Rewrite every `frequency` under `e`.  `pre` handles the three things that are not leaf rewrites:
@@ -246,9 +273,29 @@ private partial def tuneFix (ctx : TuneCtx) (e : Expr) : TuneM Expr := do
   let args ← args.mapIdxM fun i a => if i < 4 then pure a else tune ctx a
   return mkAppN e.getAppFn ((args.set! 2 f').set! 3 (← instantiateMVars hmono))
 
-/-- One `frequency` site: literal weights become `Tuning.weight θ (offset + j) d` reads, and the
-positivity side condition is replaced by one that holds for every `θ`.  The site is recorded
-*before* its branches are traversed, so offsets — and hence site names — run outside-in. -/
+/-- One `frequency` site: each weight the attribute can read as a positive `Nat` literal becomes a
+`Tuning.weight θ i d` read, and the positivity side condition is replaced by one that holds for every
+`θ`.  The site is recorded *before* its branches are traversed, so offsets — and hence site names —
+run outside-in.
+
+A weight it *cannot* read that way is left exactly as written, and consumes no schedule slot: it is
+not a knob.  Two kinds arise, and leaving them alone is right for both.
+
+* A literal `0`.  Such a branch is outside the generator's support (see `SPMF.support_frequency`), so
+  turning it into a `Tuning.weight` read — which clamps to `≥ 1` — would *add* to the support and
+  break the θ-invariance that makes tuning safe.  Left as `0`, it stays out under every `θ`.
+* A weight computed from the generator's arguments, `if xs.isEmpty then 0 else 1` being the idiom for
+  pruning a branch whose support is empty on that input.  There is no literal to record in
+  `<def>.defaults`, and clamping it to `≥ 1` would re-enable a branch the author proved unreachable.
+
+So the rule is one rule: the attribute tunes the weights it can account for and leaves the rest
+untouched, which keeps `<def>.defaults` a closed term, keeps `tuned_defaults` an `Eq.refl`, and keeps
+the set of positively-weighted branches identical under every `θ`.  `Site.fixed` records which
+branches were left alone, so `#eval <def>.sites` still shows the whole picture.
+
+If *no* weight at a site is readable there is nothing to tune, and the `frequency` is left untouched
+rather than reported as an error — a generator all of whose weights are computed is simply not
+tunable at that site. -/
 private partial def tuneFrequency (ctx : TuneCtx) (e : Expr) : TuneM Expr := do
   let args := e.getAppArgs
   let monad := args[0]!
@@ -266,38 +313,51 @@ private partial def tuneFrequency (ctx : TuneCtx) (e : Expr) : TuneM Expr := do
   let mut gens : Array Expr := #[]
   let mut defaults : Array (Nat × Nat) := #[]
   let mut holes : Array Nat := #[]
+  let mut fixed : Array Nat := #[]
+  -- position (in the branch list) and schedule index of the first branch that became a knob; the
+  -- positivity proof points at that one, and it need not be the head
+  let mut firstKnob : Option (Nat × Nat) := none
   for (elem, j) in elems.zipIdx do
     let eargs := elem.getAppArgs
     unless elem.getAppFn.isConstOf ``Prod.mk && eargs.size == 4 do
       throwError "tunable: `{ctx.declName}` has a `frequency` branch that is not a literal \
         `(weight, generator)` pair:{indentExpr elem}"
     -- a weight given its own `let` is fine too, for the same reason the branch list may have one
-    let some w ← (do
-        if let some w := eargs[2]!.nat? then return some w
-        return (← zetaExpandLocals eargs[2]!).nat?)
-      | throwError "tunable: weights must be `Nat` literals — they become the entries of \
-          `{ctx.declName}.defaults`; got:{indentExpr eargs[2]!}"
-    if w == 0 then
+    let w? ← (do
+      if let some w := eargs[2]!.nat? then return some w
+      return (← zetaExpandLocals eargs[2]!).nat?)
+    if w? == some 0 then
       throwError "tunable: a literal weight of 0 is rejected: a zero weight removes its branch \
         from the generator's support (see `SPMF.support_frequency`), breaking support-completeness \
         (`IsSoundAndComplete`). To prune a branch, remove it from the source instead."
-    defaults := defaults.push (w, 0)
+    match w? with
+    | some w =>
+      let i := offset + defaults.size
+      if firstKnob.isNone then firstKnob := some (j, i)
+      defaults := defaults.push (w, 0)
+      weights := weights.push (← mkAppM ``Tuning.weight #[ctx.θ, mkNatLit i, d])
+    | none =>
+      fixed := fixed.push j
+      weights := weights.push eargs[2]!
     holes := holes.push (← branchHoles ctx monad eargs[3]!)
-    weights := weights.push (← mkAppM ``Tuning.weight #[ctx.θ, mkNatLit (offset + j), d])
     gens := gens.push eargs[3]!
+  let some (knobPos, knobIdx) := firstKnob
+    | -- nothing readable here; leave this `frequency` (and its side condition) exactly as it is
+      return mkAppN e.getAppFn (#[monad, α, inst, gs, args[4]!]
+        ++ (← (args.extract 5 args.size).mapM (tune ctx)))
   let siteName := ctx.declName ++ Name.mkSimple s!"site{(← get).sites.size}"
   modify fun st => { st with
-    nextOffset := offset + elems.length
+    nextOffset := offset + defaults.size
     defaults := st.defaults ++ defaults
-    sites := st.sites.push ⟨siteName, offset, elems.length, holes⟩ }
+    sites := st.sites.push ⟨siteName, offset, defaults.size, holes, fixed⟩ }
   let tunedGens ← gens.mapM (tune ctx)
   let genTy ← mkArrow (mkConst ``Unit) (mkApp monad α)
   let prodTy ← mkAppM ``Prod #[mkConst ``Nat, genTy]
   let pairs ← (weights.zip tunedGens).toList.mapM fun (w, g) => mkAppM ``Prod.mk #[w, g]
   let gs' ← mkListLit prodTy pairs
-  let tl ← mkListLit prodTy pairs.tail
-  let h' ← mkAppOptM ``Tuning.sum_map_fst_pos
-    #[genTy, ctx.θ, mkNatLit offset, d, tunedGens[0]!, tl]
+  let h' ← mkAppOptM ``Tuning.sum_map_fst_pos_of_mem
+    #[genTy, ctx.θ, mkNatLit knobIdx, d, tunedGens[knobPos]!, gs',
+      ← mkListMemProof prodTy pairs knobPos]
   let rest ← (args.extract 5 args.size).mapM (tune ctx)
   return mkAppN e.getAppFn (#[monad, α, inst, gs', h'] ++ rest)
 
@@ -316,7 +376,8 @@ private def mkTuningLit (entries : Array (Nat × Nat)) : MetaM Expr := do
 /-- `#[⟨name, offset, arity, holes⟩, …] : Array Site` as a closed term. -/
 private def mkSitesLit (sites : Array Site) : MetaM Expr := do
   let elems := sites.toList.map fun s =>
-    mkAppN (mkConst ``Site.mk) #[toExpr s.name, toExpr s.offset, toExpr s.arity, toExpr s.holes]
+    mkAppN (mkConst ``Site.mk)
+      #[toExpr s.name, toExpr s.offset, toExpr s.arity, toExpr s.holes, toExpr s.fixed]
   mkAppM ``List.toArray #[← mkListLit (mkConst ``Site) elems]
 
 /-- Tune one declaration's body: introduce `θ` after the first `k` binders of `type`, rewrite the
