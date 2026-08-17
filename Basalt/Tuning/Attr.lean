@@ -394,7 +394,11 @@ private def tuneBody (declName : Name) (depthName? : Option Name) (type value : 
             depthName := depthName?.getD `depth
             depthExplicit := depthName?.isSome
             outer := xs.map (·.fvarId!) }
-        mkLambdaFVars (xs.push θ) (← tune ctx (value.beta xs))
+        -- Rewriting a `frequency` orphans the `let` that bound its branch list and the `have` that
+        -- bound its side condition; without this the emitted body carries a dead copy of every
+        -- branch list, doubling the term. Dropping an unused `let` is definitional, so
+        -- `tuned_defaults` is unaffected.
+        mkLambdaFVars (xs.push θ) (← dropUnusedLets (← tune ctx (value.beta xs)))
 
 /-- Executable code for a recursive definition comes from its `_unsafe_rec` companion, looked up by
 name, so the tuned generator needs its own.  Recursion there is a self-reference to a constant rather
